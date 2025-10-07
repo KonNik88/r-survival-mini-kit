@@ -1,0 +1,9 @@
+# Не влияем на статистику языков
+report.html linguist-documentation
+*_files/* linguist-vendored
+*.css linguist-vendored
+*.js  linguist-vendored
+
+# Явно подсвечиваем R
+*.Rmd linguist-language=R
+*.R   linguist-language=R
