@@ -1,0 +1,176 @@
+---
+title: "Clinical Survival Mini-Kit (R)"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    theme: flatly
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 8, fig.height = 5)
+set.seed(42)  # reproducibility for CV, sampling, etc.
+
+library(tidyverse)   # dplyr, ggplot2, etc.
+library(survival)
+library(glmnet)
+library(broom)
+library(gt)
+library(rmarkdown)
+# timeROC и riskRegression используются в разделе 5
+library(timeROC)
+suppressWarnings(suppressMessages(requireNamespace("riskRegression", quietly = TRUE)))
+
+source("R/prep.R")
+source("R/km_plots.R")
+source("R/cox_models.R")
+source("R/eval.R")
+```
+
+# 1) Data & Setup
+
+We'll use the classic `survival::lung` dataset.
+
+```{r data-load}
+df <- load_data("lung")
+glimpse(df)
+summary(df)
+```
+
+# 2) Kaplan–Meier & Log-Rank
+
+KM curves by sex; the log-rank p-value is shown on the plot.
+
+```{r km-sex, fig.height=5.5}
+km_section(df, group = "sex")$plot
+```
+
+Optionally by ECOG performance status (`ph.ecog`):
+
+```{r km-ecog, fig.height=5.5}
+df$ph.ecog_f <- factor(df$ph.ecog)
+km_section(df, group = "ph.ecog_f")$plot
+```
+
+# 3) Cox PH (baseline)
+
+We fit a simple Cox model with age and ECOG; we inspect HRs and proportional hazards.
+
+```{r cox-basic}
+res <- coxph_basic(df, survival::Surv(time, status) ~ age + ph.ecog)
+res$tidy %>%
+  mutate(across(c(estimate, conf.low, conf.high), ~round(.x, 3))) %>%
+  gt::gt() %>% gt::fmt_missing(columns = everything(), missing_text = "-")
+```
+
+Check proportional hazards (Schoenfeld residuals):
+
+```{r cox-zph, fig.height=5.5}
+if (!is.null(res$zph)) {
+  print(res$zph)
+  plot(res$zph)
+}
+```
+
+# 4) Regularized Cox (LASSO)
+
+We run LASSO-Cox with 5-fold CV on a small set of variables.
+
+```{r cox-lasso, fig.height=5}
+lasso <- cox_lasso(df)
+plot(lasso$cv)
+```
+
+We derive a linear predictor (risk score) at **`lambda.min`** (and compare with `lambda.1se`).  
+`lambda.min` usually carries more signal on small datasets.
+
+```{r lp-and-strata}
+# LP at lambda.min and lambda.1se
+lp_min <- as.numeric(predict(lasso$model, newx = lasso$x, s = lasso$cv$lambda.min, type = "link"))
+lp_1se <- as.numeric(predict(lasso$model, newx = lasso$x, s = lasso$cv$lambda.1se, type = "link"))
+
+cat(sprintf("sd(lp_min)=%.4f, sd(lp_1se)=%.4f\n", sd(lp_min), sd(lp_1se)))
+
+coefs_min <- as.matrix(coef(lasso$cv, s = "lambda.min"))
+coefs_1se <- as.matrix(coef(lasso$cv, s = "lambda.1se"))
+
+cat("Non-zero coefficients at lambda.min (first few):\n")
+print(head(coefs_min[coefs_min != 0, , drop = FALSE]))
+cat("Non-zero coefficients at lambda.1se (first few):\n")
+print(head(coefs_1se[coefs_1se != 0, , drop = FALSE]))
+
+# Use lambda.min for downstream (more discriminative on small n)
+lp <- lp_min
+df$strata <- risk_strata(lp)
+table(df$strata)
+```
+
+KM by risk strata:
+
+```{r km-strata, fig.height=5.5}
+km_by_strata(df, df$strata)$plot
+```
+
+# 5) Time-dependent ROC (adaptive horizons)
+
+We try several horizons (365, 540, 730 days) and report the first valid AUC.  
+Primary metric via `timeROC`; if all NA, fallback to `riskRegression::Score` (Uno’s AUC).
+
+```{r time-roc}
+cand_times <- c(365, 540, 730)
+
+# --- primary: timeROC ---
+roc_list <- lapply(cand_times, function(ti) {
+  tryCatch(time_roc(df, lp, horizon_days = ti), error = function(e) NULL)
+})
+auc_tbl <- data.frame(time = cand_times, AUC = NA_real_)
+for (i in seq_along(roc_list)) {
+  r <- roc_list[[i]]
+  if (!is.null(r)) {
+    a <- suppressWarnings(r$AUC[1])
+    if (is.finite(a)) auc_tbl$AUC[i] <- a
+  }
+}
+
+# --- fallback: riskRegression::Score (Uno's AUC) ---
+if (all(is.na(auc_tbl$AUC)) && requireNamespace("riskRegression", quietly = TRUE)) {
+  df$marker <- lp
+  sc <- tryCatch(
+    riskRegression::Score(object = list(lp = df$marker),
+                          formula = Surv(time, status) ~ 1,
+                          data = df,
+                          metrics = "AUC",
+                          times = cand_times,
+                          summary = "ipa"),
+    error = function(e) NULL
+  )
+  if (!is.null(sc) && !is.null(sc$AUC) && !is.null(sc$AUC$score)) {
+    # Extract AUC safely (structure may vary by version)
+    if ("AUC" %in% names(sc$AUC$score)) {
+      auc_tbl$AUC <- suppressWarnings(as.numeric(sc$AUC$score$AUC))
+    } else if ("score" %in% names(sc$AUC)) {
+      try({
+        auc_tbl$AUC <- suppressWarnings(as.numeric(sc$AUC$score$AUC))
+      }, silent = TRUE)
+    }
+  }
+}
+
+if (all(is.na(auc_tbl$AUC))) {
+  message("AUC could not be computed at candidate horizons by both timeROC and riskRegression.")
+}
+gt::gt(auc_tbl)
+```
+
+# 6) Notes & Limitations
+
+- This is a **didactic** mini-kit; clinical decisions require careful model checks, external validation and domain expertise.  
+- The Cox PH assumption should be vetted; if violated, consider stratified models or time-varying effects.  
+- LASSO is used here for compact illustration; alternative penalties (elastic net) or feature engineering may help.
+
+# 7) Session info
+
+```{r session-info, echo=FALSE}
+sessionInfo()
+```
